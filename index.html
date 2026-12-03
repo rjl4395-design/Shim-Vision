@@ -115,6 +115,7 @@ details p,details li{font-size:.85rem;color:var(--muted)}
       <label class="btn primary" for="cam" style="flex-direction:row;color:inherit">◉ Measure shim
         <input id="cam" type="file" accept="image/*" capture="environment" hidden>
       </label>
+      <button class="btn" id="newShim" type="button">New shim</button>
       <label class="btn" for="pick" style="flex-direction:row">Use a saved photo
         <input id="pick" type="file" accept="image/*" hidden>
       </label>
@@ -187,15 +188,16 @@ details p,details li{font-size:.85rem;color:var(--muted)}
       <div class="grid" style="margin-top:10px">
         <label for="shimL">Shim length (in)<input id="shimL" type="number" step="0.001" value="6.000"></label>
         <label for="shimW">Shim width (in)<input id="shimW" type="number" step="0.001" value="2.510"></label>
-        <label for="ppiIn">Analysis resolution (px/in)<input id="ppiIn" type="number" step="10" value="250"></label>
+        <label for="ppiIn">Analysis resolution (px/in)<input id="ppiIn" type="number" step="10" value="400"></label>
         <label for="shimT">Shim thickness (in)<input id="shimT" type="number" step="0.0001" value="0.0030"></label>
         <label for="useJig" style="flex-direction:row;align-items:center;gap:8px;grid-column:1/-1"><input id="useJig" type="checkbox" checked style="width:auto"> Use jig reference dots for scale (measures each shim's real size)</label>
-        <label for="dotX">Jig dot spacing, long (in)<input id="dotX" type="number" step="0.001" value="7.000"></label>
-        <label for="dotY">Jig dot spacing, short (in)<input id="dotY" type="number" step="0.001" value="3.500"></label>
+        <label for="jigLayout" style="grid-column:1/-1">Jig<select id="jigLayout"><option value="v2">Jig v1 / v2 (4 dots)</option><option value="v3">Jig v3 (18 dots + hold-down frame)</option></select></label>
+        <label for="dotX">Corner dot spacing, long (in)<input id="dotX" type="number" step="0.001" value="7.000"></label>
+        <label for="dotY">Corner dot spacing, short (in)<input id="dotY" type="number" step="0.001" value="3.500"></label>
       </div>
       <div class="panel" style="margin-top:12px;padding:12px;gap:8px">
         <h2>Calibrate jig with a reference shim</h2>
-        <p class="hint">Caliper one shim's outer length and width. Measure it on the jig, tap Add calibration photo, then move the shim slightly and repeat 2–3 times. The app sets the dot spacing so that shim reads its true size. No need to measure the dots.</p>
+        <p class="hint">Calibrate with the hold-down frame OFF (the frame hides the shim ends). Caliper one shim's outer length and width. Measure it on the jig, tap Add calibration photo, then move the shim slightly and repeat 2–3 times. The app sets the dot spacing so that shim reads its true size. No need to measure the dots.</p>
         <div class="grid">
           <label for="refL">Reference shim length (in)<input id="refL" type="number" step="0.001" value="6.008"></label>
           <label for="refW">Reference shim width (in)<input id="refW" type="number" step="0.001" value="2.370"></label>
@@ -256,6 +258,17 @@ const settings = store.get("sv_settings", { L: 6.000, W: 2.510, ppi: 250 });
 settings.T = settings.T || 0.003;
 if (settings.useJig === undefined) settings.useJig = true;
 settings.DX = settings.DX || 7.0; settings.DY = settings.DY || 3.5;
+settings.layout = settings.layout || "v2";
+if (!settings.v4){ if (!settings.ppi || settings.ppi === 250) settings.ppi = 400; settings.v4 = true; store.set("sv_settings", settings); }
+$("jigLayout").value = settings.layout;
+$("jigLayout").addEventListener("change", () => {
+  settings.layout = $("jigLayout").value;
+  const nom = LAYOUT_NOM[settings.layout]; settings.DX = nom[0]; settings.DY = nom[1];
+  $("dotX").value = settings.DX.toFixed(4); $("dotY").value = settings.DY.toFixed(4);
+  store.set("sv_settings", settings); shots = [];
+  $("calMsg").textContent = "Jig changed: dot spacing reset to the design values. Calibrate again with the reference shim.";
+  if (lastSource) measure(lastSource, lastLabel);
+});
 $("useJig").checked = settings.useJig; $("dotX").value = settings.DX.toFixed(4); $("dotY").value = settings.DY.toFixed(4);
 ["useJig","dotX","dotY"].forEach(id => $(id).addEventListener("change", () => {
   settings.useJig = $("useJig").checked; settings.DX = parseFloat($("dotX").value) || 7; settings.DY = parseFloat($("dotY").value) || 3.5;
@@ -266,7 +279,7 @@ $("shimT").addEventListener("change", () => { settings.T = parseFloat($("shimT")
 $("shimL").value = settings.L.toFixed(3); $("shimW").value = settings.W.toFixed(3); $("ppiIn").value = settings.ppi;
 ["shimL","shimW","ppiIn"].forEach(id => $(id).addEventListener("change", () => {
   settings.L = parseFloat($("shimL").value) || 6; settings.W = parseFloat($("shimW").value) || 2.51;
-  settings.ppi = Math.min(400, Math.max(120, parseFloat($("ppiIn").value) || 250));
+  settings.ppi = Math.min(500, Math.max(120, parseFloat($("ppiIn").value) || 400));
   store.set("sv_settings", settings);
   if (lastSource) measure(lastSource, lastLabel);
 }));
@@ -397,6 +410,72 @@ function homography(src, dst){
   const h = B.map((v, i) => v / A[i][i]); h.push(1); return h;
 }
 
+/* ---------- jig dot layouts (normalized: x * DX/2, y * DY/2). First 4 are the corners. ---------- */
+const LAYOUT_NOM = { v2: [7.0, 3.5], v3: [8.0, 4.1] };
+const LAYOUTS = {
+  v2: [[-1, -1], [1, -1], [1, 1], [-1, 1]],
+  v3: (() => {
+    const L = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
+    [-2.4, -0.8, 0.8, 2.4].forEach(x => { L.push([x / 4, -1]); L.push([x / 4, 1]); });
+    [-1.0, 0, 1.0].forEach(y => { L.push([-1, y / 2.05]); L.push([1, y / 2.05]); });
+    return L;
+  })()
+};
+const layoutPts = () => (LAYOUTS[settings.layout] || LAYOUTS.v2).map(([a, b]) => [a * settings.DX / 2, b * settings.DY / 2]);
+function applyH(H, p){ const w = H[6] * p[0] + H[7] * p[1] + 1; return [(H[0] * p[0] + H[1] * p[1] + H[2]) / w, (H[3] * p[0] + H[4] * p[1] + H[5]) / w]; }
+// least-squares homography over N >= 4 point pairs (Hartley-normalized), maps src -> dst
+function homographyLS(src, dst){
+  const norm = P => { const n = P.length; let mx = 0, my = 0; P.forEach(p => { mx += p[0]; my += p[1]; }); mx /= n; my /= n;
+    let d = 0; P.forEach(p => d += Math.hypot(p[0] - mx, p[1] - my)); const k = Math.SQRT2 / (d / n || 1); return { mx, my, k, Q: P.map(p => [(p[0] - mx) * k, (p[1] - my) * k]) }; };
+  const a = norm(src), b = norm(dst), M = Array.from({ length: 8 }, () => new Float64Array(9));
+  for (let i = 0; i < src.length; i++){
+    const [x, y] = a.Q[i], [X, Y] = b.Q[i];
+    for (const [row, rhs] of [[[x, y, 1, 0, 0, 0, -x * X, -y * X], X], [[0, 0, 0, x, y, 1, -x * Y, -y * Y], Y]])
+      for (let r = 0; r < 8; r++){ for (let c = 0; c < 8; c++) M[r][c] += row[r] * row[c]; M[r][8] += row[r] * rhs; }
+  }
+  for (let c = 0; c < 8; c++){
+    let p = c; for (let r = c + 1; r < 8; r++) if (Math.abs(M[r][c]) > Math.abs(M[p][c])) p = r;
+    [M[c], M[p]] = [M[p], M[c]];
+    for (let r = 0; r < 8; r++){ if (r === c) continue; const f = M[r][c] / M[c][c]; for (let k = c; k <= 8; k++) M[r][k] -= f * M[c][k]; }
+  }
+  const h = []; for (let i = 0; i < 8; i++) h.push(M[i][8] / M[i][i]);
+  // H = Tb^-1 * Hn * Ta
+  const Hn = [[h[0], h[1], h[2]], [h[3], h[4], h[5]], [h[6], h[7], 1]];
+  const Ta = [[a.k, 0, -a.k * a.mx], [0, a.k, -a.k * a.my], [0, 0, 1]], Tbi = [[1 / b.k, 0, b.mx], [0, 1 / b.k, b.my], [0, 0, 1]];
+  const mul = (A, B) => A.map((r, i) => [0, 1, 2].map(j => r[0] * B[0][j] + r[1] * B[1][j] + r[2] * B[2][j]));
+  const H = mul(mul(Tbi, Hn), Ta), s = H[2][2];
+  return [H[0][0] / s, H[0][1] / s, H[0][2] / s, H[1][0] / s, H[1][1] / s, H[1][2] / s, H[2][0] / s, H[2][1] / s];
+}
+// one-term radial lens model about the image centre: p' = c + (p - c)(1 + k1 r^2 / R^2)
+const undistort = (p, k1, w, h) => { const cx = w / 2, cy = h / 2, R2 = (Math.max(w, h) / 2) ** 2, dx = p[0] - cx, dy = p[1] - cy, f = 1 + k1 * (dx * dx + dy * dy) / R2; return [cx + dx * f, cy + dy * f]; };
+function distort(q, k1, w, h){ // inverse of undistort
+  if (!k1) return q;
+  const cx = w / 2, cy = h / 2, R2 = (Math.max(w, h) / 2) ** 2; let px = q[0], py = q[1];
+  for (let i = 0; i < 5; i++){ const dx = px - cx, dy = py - cy, f = 1 + k1 * (dx * dx + dy * dy) / R2; px = cx + (q[0] - cx) / f; py = cy + (q[1] - cy) / f; }
+  return [px, py];
+}
+function invH(h){
+  const a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], k = h[7];
+  const m = [e - f * k, c * k - b, b * f - c * e, f * g - d, a - c * g, c * d - a * f, d * k - e * g, b * g - a * k, a * e - b * d];
+  return m.slice(0, 8).map(v => v / m[8]);
+}
+function fitDots(img, inch, w, h){
+  const rmsFor = k1 => { const P = img.map(p => undistort(p, k1, w, h)), H = homographyLS(P, inch);
+    let e = 0; P.forEach((p, i) => { const q = applyH(H, p); e += (q[0] - inch[i][0]) ** 2 + (q[1] - inch[i][1]) ** 2; }); return { H, rms: Math.sqrt(e / P.length), k1 }; };
+  let best = rmsFor(0);
+  if (img.length >= 10){
+    let lo = -0.05, hi = 0.05; const g = (Math.sqrt(5) - 1) / 2;
+    let c = hi - g * (hi - lo), d = lo + g * (hi - lo), fc = rmsFor(c), fd = rmsFor(d);
+    for (let it = 0; it < 40; it++){
+      if (fc.rms < fd.rms){ hi = d; d = c; fd = fc; c = hi - g * (hi - lo); fc = rmsFor(c); }
+      else { lo = c; c = d; fc = fd; d = lo + g * (hi - lo); fd = rmsFor(d); }
+    }
+    const k = fc.rms < fd.rms ? fc : fd;
+    if (k.rms < 0.85 * best.rms) best = k;
+  }
+  return best;
+}
+
 /* ---------- jig reference dots ---------- */
 function findDots(small, work, shim, mx, my, ct, st, su, gm){
   const w = small.w, h = small.h, n = w * h, d = small.d;
@@ -424,7 +503,7 @@ function findDots(small, work, shim, mx, my, ct, st, su, gm){
   }
   const ppiS = 2 * su / 6.0, dExp = 0.25 * ppiS, aExp = Math.PI / 4 * dExp * dExp;
   const cand = blobs.filter(b => !b.edge && b.cnt > 0.25 * aExp && b.cnt < 3.5 * aExp && b.bw / b.bh > 0.6 && b.bw / b.bh < 1.67 && b.cnt / (b.bw * b.bh) > 0.55);
-  const signs = [[-1, -1], [1, -1], [1, 1], [-1, 1]], pick = [];
+  const signs = [[-1, -1], [1, -1], [1, 1], [-1, 1]], pick = [], LP = layoutPts();
   for (const [a, b] of signs){
     const eu = a * settings.DX / 2 * ppiS, ev = b * settings.DY / 2 * ppiS;
     let best = null, bd = 1.0 * ppiS;
@@ -434,6 +513,16 @@ function findDots(small, work, shim, mx, my, ct, st, su, gm){
     }
     if (!best) return { dots: null, why: `Jig dots not found (${cand.length} dot-like marks seen). Using the entered shim size.` };
     pick.push(best);
+  }
+  // predict the remaining layout dots from the 4 corners and match them
+  const inch = LP.slice(0, 4);
+  if (LP.length > 4){
+    const Hs = homographyLS(LP.slice(0, 4), pick.map(b => [b.cx, b.cy])), used = new Set(pick);
+    for (let k = 4; k < LP.length; k++){
+      const q = applyH(Hs, LP[k]); let best = null, bd = 0.3 * ppiS;
+      for (const c of cand){ if (used.has(c)) continue; const dd = Math.hypot(c.cx - q[0], c.cy - q[1]); if (dd < bd){ bd = dd; best = c; } }
+      if (best){ used.add(best); pick.push(best); inch.push(LP[k]); }
+    }
   }
   // sub-pixel centroid of each dot on the full-resolution image
   const K = work.w / w, wd = work.d, W = work.w;
@@ -447,13 +536,13 @@ function findDots(small, work, shim, mx, my, ct, st, su, gm){
     for (const [x, y, v] of vals){ const wt = Math.max(0, lightDots ? v - thr : thr - v); sw += wt; sx += wt * x; sy += wt * y; }
     return [sx / sw, sy / sw];
   });
-  return { dots: out };
+  return { dots: out, inch, expected: LP.length };
 }
 
 /* ---------- analysis ---------- */
 function analyze(src){
   const t0 = performance.now();
-  const small = toImage(src, 640), work = toImage(src, 2400);
+  const small = toImage(src, 640), work = toImage(src, 4032);
   const sw = small.w, sh = small.h, n = sw * sh;
 
   // 1. find the brass shim
@@ -533,14 +622,14 @@ function analyze(src){
   if (side(0) + side(2) < side(1) + side(3)) C = [C[1], C[2], C[3], C[0]];
   const longPx = (side(0) + side(2)) / 2, shortPx = (side(1) + side(3)) / 2;
   // 3b. scale: jig reference dots if found, otherwise the entered shim size
-  let shimL = settings.L, shimW = settings.W, scaleSrc = "shim", dots = null, dotMiss = "";
+  let shimL = settings.L, shimW = settings.W, scaleSrc = "shim", dots = null, dotMiss = "", dotFit = null, rectMap = null;
   if (settings.useJig){
     const r = findDots(small, work, shim, mx, my, ct, st, su, gm);
     if (r.dots){
-      const Hd = homography(r.dots, [[-settings.DX / 2, -settings.DY / 2], [settings.DX / 2, -settings.DY / 2], [settings.DX / 2, settings.DY / 2], [-settings.DX / 2, settings.DY / 2]]);
-      const tf = p => { const w = Hd[6] * p[0] + Hd[7] * p[1] + 1; return [(Hd[0] * p[0] + Hd[1] * p[1] + Hd[2]) / w, (Hd[3] * p[0] + Hd[4] * p[1] + Hd[5]) / w]; };
-      const Ci = C.map(tf), d = (a, b) => Math.hypot(Ci[b][0] - Ci[a][0], Ci[b][1] - Ci[a][1]);
+      const fit = fitDots(r.dots, r.inch, work.w, work.h);
+      const Ci = C.map(p => applyH(fit.H, undistort(p, fit.k1, work.w, work.h))), d = (a, b) => Math.hypot(Ci[b][0] - Ci[a][0], Ci[b][1] - Ci[a][1]);
       shimL = (d(0, 1) + d(2, 3)) / 2; shimW = (d(1, 2) + d(3, 0)) / 2; scaleSrc = "jig"; dots = r.dots;
+      dotFit = { n: r.dots.length, expected: r.expected, rms: fit.rms, k1: fit.k1 }; rectMap = { H: fit.H, k1: fit.k1, Ci };
     } else dotMiss = r.why;
   }
   const aspectErr = scaleSrc === "jig" ? 0 : (longPx / shortPx) / (settings.L / settings.W) - 1;
@@ -548,10 +637,15 @@ function analyze(src){
   // 4. straighten
   const ppi = settings.ppi, Wr = Math.round(shimL * ppi), Hr = Math.round(shimW * ppi);
   const H = homography([[0, 0], [Wr, 0], [Wr, Hr], [0, Hr]], C);
+  let srcPt = (uu, vv) => applyH(H, [uu, vv]);
+  if (rectMap){ // rectangle px -> jig inches -> ideal camera px -> real (lens-distorted) camera px
+    const Hr2i = homography([[0, 0], [Wr, 0], [Wr, Hr], [0, Hr]], rectMap.Ci), Hi = invH(rectMap.H), k1 = rectMap.k1;
+    srcPt = (uu, vv) => distort(applyH(Hi, applyH(Hr2i, [uu, vv])), k1, work.w, work.h);
+  }
   const N = Wr * Hr, rgb = new Uint8ClampedArray(N * 4), L3 = new Float32Array(N * 3);
   for (let v = 0; v < Hr; v++) for (let u = 0; u < Wr; u++){
-    const uu = u + 0.5, vv = v + 0.5, ww = H[6] * uu + H[7] * vv + 1;
-    bilinear(work, (H[0] * uu + H[1] * vv + H[2]) / ww, (H[3] * uu + H[4] * vv + H[5]) / ww, col);
+    const uu = u + 0.5, vv = v + 0.5, sp = srcPt(uu, vv);
+    bilinear(work, sp[0], sp[1], col);
     const i = v * Wr + u, o = i * 4;
     rgb[o] = col[0]; rgb[o + 1] = col[1]; rgb[o + 2] = col[2]; rgb[o + 3] = 255;
     lab(rgb[o], rgb[o + 1], rgb[o + 2], L3, i * 3);
@@ -602,7 +696,7 @@ function analyze(src){
   for (let v = 0; v < Hr; v += 2) for (let u = 0; u < Wr; u += 2){ const e = edgeDist(u, v); if (e > 0.06 && e < 0.4 && !paint[v * Wr + u]){ gt++; const i = (v * Wr + u) * 3; if (L3[i] > 44 && Math.hypot(L3[i + 1], L3[i + 2]) < 20) gl++; } }
 
   return { work, C, lines, Wr, Hr, ppi, rgb, paint, Ain, Lin, Weff: Ain / Lin, Wmed, bbox: [(maxU - minU + 1) / ppi, (maxV - minV + 1) / ppi],
-    sep, edgeHit, glare: gt ? gl / gt : 0, aspectErr, maxRms: Math.max(...lines.map(l => l.rms)), res: shimL / longPx, shimL, shimW, scaleSrc, dots, dotMiss,
+    sep, edgeHit, glare: gt ? gl / gt : 0, aspectErr, maxRms: Math.max(...lines.map(l => l.rms)), res: shimL / longPx, shimL, shimW, scaleSrc, dots, dotMiss, dotFit,
     frac: Ain / (shimL * shimW), ms: performance.now() - t0 };
 }
 
@@ -629,20 +723,41 @@ function drawRect(r){
   x.putImageData(img, 0, 0);
 }
 function chip(text, kind){ const s = document.createElement("span"); s.className = "chip " + kind; s.textContent = text; return s; }
+let shots = [];
+$("newShim").addEventListener("click", () => { shots = []; setStatus("Ready for the next shim. Its shots will be averaged together."); });
 function render(r){
+  // multi-shot averaging: shots of the same shim are averaged; a >2% area jump starts a new shim
+  if (shots.length && shots[shots.length - 1].src === r.src) shots[shots.length - 1] = r;
+  else {
+    const mA = shots.length ? shots.reduce((a, x) => a + x.Ain, 0) / shots.length : 0;
+    if (shots.length && (shots[0].src && shots[0].src._sample || Math.abs(r.Ain / mA - 1) > 0.008)) shots = [];
+    shots.push(r);
+  }
+  const n = shots.length, mean = k => shots.reduce((a, x) => a + x[k], 0) / n;
+  const A = mean("Ain"), Lm = mean("Lin"), sdA = n > 1 ? Math.sqrt(shots.reduce((a, x) => a + (x.Ain - A) ** 2, 0) / (n - 1)) : 0;
+  r = Object.assign({}, r, { shotA: r.Ain, Ain: A, Lin: Lm, Weff: A / Lm, nShots: n, sdA });
   last = r;
-  $("rArea").innerHTML = r.Ain.toFixed(3) + "<small>in²</small>";
+  $("rArea").innerHTML = r.Ain.toFixed(3) + "<small>in²" + (r.nShots > 1 ? " · avg of " + r.nShots : "") + "</small>";
   $("rL").innerHTML = r.Lin.toFixed(3) + "<small>in</small>";
   $("rW").innerHTML = r.Weff.toFixed(3) + "<small>in</small>";
   $("rRes").innerHTML = (r.res * 1000).toFixed(1) + "<small>mil/px</small>";
   $("rShim").innerHTML = r.shimL.toFixed(3) + "×" + r.shimW.toFixed(3) + "<small>in</small>";
-  $("rNote").textContent = `Shim ${r.shimL.toFixed(3)} × ${r.shimW.toFixed(3)} in (${r.scaleSrc === "jig" ? "measured from jig dots" : "entered size"}). Width (for calculator) = area ÷ length. Median width ${r.Wmed.toFixed(3)} in, outer box ${r.bbox[0].toFixed(3)} × ${r.bbox[1].toFixed(3)} in. Analysed in ${Math.round(r.ms)} ms.`;
+  $("rNote").textContent = `Shim ${r.shimL.toFixed(3)} × ${r.shimW.toFixed(3)} in (${r.scaleSrc === "jig" ? "measured from jig dots" : "entered size"}). Width (for calculator) = area ÷ length. Median width ${r.Wmed.toFixed(3)} in, outer box ${r.bbox[0].toFixed(3)} × ${r.bbox[1].toFixed(3)} in. ${r.nShots > 1 ? `This shot ${r.shotA.toFixed(3)} in². ` : ''}${r.dotFit && r.dotFit.k1 ? `Lens k1 ${r.dotFit.k1.toFixed(4)}. ` : ''}Analysed in ${Math.round(r.ms)} ms.`;
   const ch = $("chips"); ch.textContent = "";
   let issues = 0;
   if (r.maxRms > 1.5){ ch.appendChild(chip(`Shim edge not straight (${r.maxRms.toFixed(1)} px): flatten the shim`, "warn")); issues++; }
   if (r.scaleSrc === "jig") ch.appendChild(chip(`Scale from jig dots · shim measured ${r.shimL.toFixed(3)} × ${r.shimW.toFixed(3)} in`, "ok"));
   else if (settings.useJig){ ch.appendChild(chip(r.dotMiss || "Jig dots not found. Using the entered shim size.", "warn")); issues++; }
-  if (r.scaleSrc === "jig" && (r.shimL < 5.5 || r.shimL > 6.5 || r.shimW < 2.0 || r.shimW > 2.9)){ ch.appendChild(chip("Measured shim size looks wrong: check jig dot spacing in Settings", "bad")); issues++; }
+  if (r.dotFit){
+    const f = r.dotFit, mil = f.rms * 1000, lens = Math.abs(f.k1) > 1e-6 ? ` · lens corrected` : "";
+    if (f.n < f.expected){ ch.appendChild(chip(`Only ${f.n} of ${f.expected} jig dots found: keep every dot in frame and uncovered`, "warn")); issues++; }
+    if (f.n > 4){ if (mil > 4){ ch.appendChild(chip(`Dot fit ±${mil.toFixed(1)} mil (${f.n} dots): check the jig is flat and dots are flush`, "warn")); issues++; }
+      else ch.appendChild(chip(`Dot fit ±${mil.toFixed(1)} mil · ${f.n} dots${lens}`, "ok")); }
+  }
+  if (r.nShots > 1){ const pct = 100 * r.sdA / r.Ain;
+    ch.appendChild(chip(`Average of ${r.nShots} shots of this shim (tap New shim before the next one) · spread ±${r.sdA.toFixed(3)} in² (${pct.toFixed(2)}%)`, pct > 0.4 ? "warn" : "ok")); if (pct > 0.4) issues++; }
+  else ch.appendChild(chip("Take 2–4 more shots of this shim to average them (move the phone or shim slightly)", "ok"));
+  if (r.scaleSrc === "jig" && (r.shimL < (settings.layout === "v3" ? 5.2 : 5.5) || r.shimL > 6.5 || r.shimW < 2.0 || r.shimW > 2.9)){ ch.appendChild(chip("Measured shim size looks wrong: check jig dot spacing in Settings", "bad")); issues++; }
   if (Math.abs(r.aspectErr) > 0.08){ ch.appendChild(chip(`Shape off by ${(r.aspectErr * 100).toFixed(0)}%: check shim size setting or phone angle`, "warn")); issues++; }
   if (r.sep < 15){ ch.appendChild(chip(`Low paint/brass contrast (${r.sep.toFixed(0)})`, "bad")); issues++; }
   else if (r.sep < 25){ ch.appendChild(chip(`Moderate paint/brass contrast (${r.sep.toFixed(0)})`, "warn")); issues++; }
@@ -657,7 +772,7 @@ function setStatus(t){ $("status").textContent = t; }
 async function measure(source, label){
   lastSource = source; lastLabel = label;
   setStatus("Measuring…"); await new Promise(r => setTimeout(r, 30));
-  try { const r = analyze(source); render(r); setStatus(label + " · measured"); }
+  try { const r = analyze(source); r.src = source; render(r); setStatus(label + " · measured"); }
   catch (e){ last = null; $("chips").textContent = ""; $("chips").appendChild(chip(e.message, "bad"));
     ["rArea","rL","rW","rRes"].forEach(id => $(id).textContent = "—"); setStatus(label + " · not measured"); calcDFT(); }
 }
@@ -681,6 +796,9 @@ function calcDFT(){
   const W = parseFloat($("wpg").value), Sraw = parseFloat($("sol").value), S = Sraw > 1 ? Sraw / 100 : Sraw;
   let bare = parseFloat($("bare").value); const pw = parseFloat($("painted").value), mic = parseFloat($("mic").value);
   const bareCalc = !(bare > 0); const sL = last && last.scaleSrc === "jig" ? last.shimL : settings.L, sW = last && last.scaleSrc === "jig" ? last.shimW : settings.W;
+  if (bareCalc && settings.layout === "v3"){ dftNow = null; $("addLog").disabled = !last;
+    $("dftOut").textContent = "— mils"; $("dftMeta").textContent = "Weigh the bare shim: the hold-down frame covers the shim ends, so the app cannot size it for a calculated weight.";
+    const rd0 = $("rDFT"); rd0.textContent = "Enter the bare shim weight"; rd0.className = "v wait"; return; }
   if (bareCalc) bare = sL * sW * settings.T * 139.78;
   dftNow = null; $("addLog").disabled = !last;
   const rd = $("rDFT"); rd.textContent = "Enter the painted weight below"; rd.className = "v wait"; $("rPaint").textContent = "—"; $("rBare").textContent = "—"; $("rBareK").textContent = "Bare shim weight";
@@ -728,6 +846,7 @@ $("addLog").addEventListener("click", () => {
     bare: dftNow ? dftNow.bare : (bare > 0 ? bare : null), painted: pw > 0 ? pw : null, m: dftNow ? dftNow.m : null, dft: dftNow ? dftNow.dft : null, mic: dftNow ? dftNow.mic : (parseFloat($("mic").value) || null) });
   store.set("sv_log", log); renderLog();
   ["bare","painted","mic","shimId"].forEach(id => $(id).value = ""); calcDFT();
+  shots = [];
   $("addLog").textContent = "Logged ✓"; setTimeout(() => $("addLog").textContent = "Add to log", 1400);
 });
 $("copyAll").addEventListener("click", e => copyText(HEAD.join("\t") + "\n" + tsv(log), e.currentTarget));
@@ -785,19 +904,20 @@ function liveTick(){
   const c = document.createElement("canvas"); c.width = v.videoWidth; c.height = v.videoHeight; c.getContext("2d").drawImage(v, 0, 0);
   $("sampleTag").hidden = true;
   try { if (navigator.vibrate) navigator.vibrate(80); } catch (e) {}
-  measure(c, "Live " + new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })).then(() => setLive("Measured. Lift the shim out to measure the next one."));
+  shots = []; measure(c, "Live " + new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })).then(() => setLive("Measured. Lift the shim out to measure the next one."));
 }
 
 
 /* ---------- synthetic sample so the page opens working ---------- */
 function makeSample(){
-  const c = document.createElement("canvas"); c.width = 2400; c.height = 1800;
+  const c = document.createElement("canvas"); c.width = 2700; c.height = 1800;
   const x = c.getContext("2d");
   x.fillStyle = "#9da3a8"; x.fillRect(0, 0, 2400, 1800);
   const ppi = 230, Lp = 6.008 * ppi, Wp = 2.370 * ppi;
-  x.save(); x.translate(1200, 900); x.rotate(2.2 * Math.PI / 180);
+  x.save(); x.translate(1350, 900); x.rotate(2.2 * Math.PI / 180);
   x.fillStyle = "#c6cacd"; x.fillRect(-4.5 * ppi, -2.5 * ppi, 9 * ppi, 5 * ppi);
-  x.fillStyle = "#111"; [[-1, -1], [1, -1], [1, 1], [-1, 1]].forEach(([a, b]) => { x.beginPath(); x.arc(a * 3.5 * ppi, b * 1.75 * ppi, 0.125 * ppi, 0, 7); x.fill(); });
+  const nom = LAYOUT_NOM[settings.layout] || LAYOUT_NOM.v2;
+  x.fillStyle = "#111"; (LAYOUTS[settings.layout] || LAYOUTS.v2).forEach(([a, b]) => { x.beginPath(); x.arc(a * nom[0] / 2 * ppi, b * nom[1] / 2 * ppi, 0.125 * ppi, 0, 7); x.fill(); });
   x.translate(0.06 * ppi, 0.04 * ppi);
   const g = x.createLinearGradient(-Lp / 2, -Wp / 2, Lp / 2, Wp / 2); g.addColorStop(0, "#c9a24a"); g.addColorStop(1, "#b48a36");
   x.fillStyle = g; x.fillRect(-Lp / 2, -Wp / 2, Lp, Wp);
@@ -809,16 +929,21 @@ function makeSample(){
   for (let i = 0; i <= 200; i++){ const t = 1 - i / 200, X = -pL / 2 + t * pL + ox; x.lineTo(X, pW / 2 + oy + j(t * 40, 2.7, 6.3)); }
   for (let i = 0; i <= 80; i++){ const t = 1 - i / 80, Y = -pW / 2 + t * pW + oy; x.lineTo(-pL / 2 + ox + j(t * 25, 3.7, 8.3), Y); }
   x.closePath(); x.fill();
+  if (settings.layout === "v3"){ // hold-down frame: end bars over the shim ends, side rails clear of the shim
+    x.translate(-0.06 * ppi, -0.04 * ppi); x.fillStyle = "#151515";
+    x.fillRect(2.85 * ppi, -1.65 * ppi, 0.9 * ppi, 3.3 * ppi); x.fillRect(-3.75 * ppi, -1.65 * ppi, 0.9 * ppi, 3.3 * ppi);
+    x.fillRect(-3.75 * ppi, -1.65 * ppi, 7.5 * ppi, 0.25 * ppi); x.fillRect(-3.75 * ppi, 1.40 * ppi, 7.5 * ppi, 0.25 * ppi);
+    x.translate(0.06 * ppi, 0.04 * ppi); }
   x.fillStyle = "#1c1c1c"; x.font = "600 70px sans-serif"; x.fillText("2.7", -Lp / 2 + 30, -Wp / 2 + 95); x.fillText("2.6", Lp / 2 - 150, Wp / 2 - 25);
   x.restore();
-  const id = x.getImageData(0, 0, 2400, 1800), d = id.data;
+  const id = x.getImageData(0, 0, 2700, 1800), d = id.data;
   let s = 12345; const rnd = () => (s = (s * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
   for (let i = 0; i < d.length; i += 4){ const nz = (rnd() - 0.5) * 14; d[i] += nz; d[i + 1] += nz; d[i + 2] += nz; }
   x.putImageData(id, 0, 0);
   return c;
 }
 if ("serviceWorker" in navigator && location.protocol === "https:") navigator.serviceWorker.register("sw.js").catch(() => {});
-measure(makeSample(), "Sample (synthetic shim 6.008 × 2.370 in on jig, true area ≈ 8.514 in²)");
+const _sc = makeSample(); _sc._sample = true; measure(_sc, "Sample (synthetic shim 6.008 × 2.370 in on jig, true area ≈ 8.514 in²)");
 })();
 </script>
 
