@@ -192,6 +192,7 @@ details p,details li{font-size:.85rem;color:var(--muted)}
         <label for="shimT">Shim thickness (in)<input id="shimT" type="number" step="0.0001" value="0.0030"></label>
         <label for="useJig" style="flex-direction:row;align-items:center;gap:8px;grid-column:1/-1"><input id="useJig" type="checkbox" checked style="width:auto"> Use jig reference dots for scale (measures each shim's real size)</label>
         <label for="jigLayout" style="grid-column:1/-1">Jig<select id="jigLayout"><option value="v2">Jig v1 / v2 (4 dots)</option><option value="v3">Jig v3 (18 dots + hold-down frame)</option></select></label>
+        <label for="frameOn" style="flex-direction:row;align-items:center;gap:8px;grid-column:1/-1"><input id="frameOn" type="checkbox" checked style="width:auto"> Hold-down frame is on (it hides the shim ends, so the bare weight must be weighed)</label>
         <label for="dotX">Corner dot spacing, long (in)<input id="dotX" type="number" step="0.001" value="7.000"></label>
         <label for="dotY">Corner dot spacing, short (in)<input id="dotY" type="number" step="0.001" value="3.500"></label>
       </div>
@@ -261,6 +262,9 @@ settings.DX = settings.DX || 7.0; settings.DY = settings.DY || 3.5;
 settings.layout = settings.layout || "v2";
 if (!settings.v4){ if (!settings.ppi || settings.ppi === 250) settings.ppi = 400; settings.v4 = true; store.set("sv_settings", settings); }
 $("jigLayout").value = settings.layout;
+if (settings.frameOn === undefined) settings.frameOn = true;
+$("frameOn").checked = settings.frameOn;
+$("frameOn").addEventListener("change", () => { settings.frameOn = $("frameOn").checked; store.set("sv_settings", settings); calcDFT(); });
 $("jigLayout").addEventListener("change", () => {
   settings.layout = $("jigLayout").value;
   const nom = LAYOUT_NOM[settings.layout]; settings.DX = nom[0]; settings.DY = nom[1];
@@ -833,8 +837,9 @@ function calcDFT(){
   const W = parseFloat($("wpg").value), Sraw = parseFloat($("sol").value), S = Sraw > 1 ? Sraw / 100 : Sraw;
   let bare = parseFloat($("bare").value); const pw = parseFloat($("painted").value), mic = parseFloat($("mic").value);
   const bareCalc = !(bare > 0); const sL = last && last.scaleSrc === "jig" ? last.shimL : settings.L, sW = last && last.scaleSrc === "jig" ? last.shimW : settings.W;
-  if (bareCalc && settings.layout === "v3"){ dftNow = null; $("addLog").disabled = !last;
-    $("dftOut").textContent = "— mils"; $("dftMeta").textContent = "Weigh the bare shim: the hold-down frame covers the shim ends, so the app cannot size it for a calculated weight.";
+  const fullShim = !!(last && last.scaleSrc === "jig" && !(settings.layout === "v3" && settings.frameOn));
+  if (bareCalc && settings.layout === "v3" && settings.frameOn){ dftNow = null; $("addLog").disabled = !last;
+    $("dftOut").textContent = "— mils"; $("dftMeta").textContent = "Weigh the bare shim: the hold-down frame covers the shim ends, so the app cannot size it for a calculated weight. To test a calculated bare weight, take the frame off and untick “Hold-down frame is on” in Settings.";
     const rd0 = $("rDFT"); rd0.textContent = "Enter the bare shim weight"; rd0.className = "v wait"; return; }
   if (bareCalc) bare = sL * sW * settings.T * 139.78;
   dftNow = null; $("addLog").disabled = !last;
@@ -845,12 +850,15 @@ function calcDFT(){
   const m = pw - bare, VS = 1 - W * (1 - S) / 8.34, rho = W * S / VS * 0.119826;
   if (m <= 0 || VS <= 0){ $("dftOut").textContent = "— mils"; $("dftMeta").textContent = `Paint weight comes out ${m.toFixed(4)} g. Check the weights${bareCalc ? " or weigh the bare shim" : ""}.`; return; }
   const dft = 1000 / 16.387064 * m / (rho * last.Ain);
-  dftNow = { m, rho, dft, bare, bareCalc, mic: mic > 0 ? mic : null };
+  let cmp = null;
+  if (!bareCalc && fullShim){ const cb = sL * sW * settings.T * 139.78, cm = pw - cb; if (cm > 0) cmp = { bare: cb, dft: 1000 / 16.387064 * cm / (rho * last.Ain) }; }
+  dftNow = { m, rho, dft, bare, bareCalc, mic: mic > 0 ? mic : null, cmp, sL: fullShim ? sL : null, sW: fullShim ? sW : null };
   $("dftOut").textContent = dft.toFixed(2) + " mils";
   rd.className = "v"; rd.innerHTML = dft.toFixed(2) + "<small>mils</small>";
   $("rPaint").innerHTML = m.toFixed(4) + "<small>g</small>";
   $("rBare").innerHTML = bare.toFixed(4) + "<small>g</small>"; $("rBareK").textContent = bareCalc ? "Bare weight (calculated)" : "Bare weight (weighed)";
-  $("dftMeta").textContent = (bareCalc ? `bare ${bare.toFixed(4)} g calculated (${sL.toFixed(3)}×${sW.toFixed(3)}×${settings.T} in brass; weigh it for best accuracy) · ` : "") + `paint ${m.toFixed(4)} g · ρ ${rho.toFixed(3)} g/cm³ · area ${last.Ain.toFixed(3)} in²` + (dftNow.mic ? ` · Mic − Weight ${(dftNow.mic - dft >= 0 ? "+" : "")}${(dftNow.mic - dft).toFixed(2)}` : "");
+  $("dftMeta").textContent = (bareCalc ? `bare ${bare.toFixed(4)} g calculated (${sL.toFixed(3)}×${sW.toFixed(3)}×${settings.T} in brass; weigh it for best accuracy) · ` : "") + `paint ${m.toFixed(4)} g · ρ ${rho.toFixed(3)} g/cm³ · area ${last.Ain.toFixed(3)} in²` + (dftNow.mic ? ` · Mic − Weight ${(dftNow.mic - dft >= 0 ? "+" : "")}${(dftNow.mic - dft).toFixed(2)}` : "")
+    + (cmp ? ` · Calculated bare would be ${cmp.bare.toFixed(4)} g (${(cmp.bare - bare >= 0 ? "+" : "")}${(cmp.bare - bare).toFixed(4)} g vs weighed) → ${cmp.dft.toFixed(2)} mils` : "");
 }
 
 /* ---------- log ---------- */
@@ -868,8 +876,8 @@ function renderLog(){
     b.addEventListener("click", () => copyText(tsv([e]), b)); td.appendChild(b); tr.appendChild(td); tb.appendChild(tr);
   });
 }
-function tsv(rows){ return rows.map(e => [new Date(e.t).toLocaleString(), e.color, e.id || "", fmt(e.bare, 4), fmt(e.painted, 4), fmt(e.m, 4), fmt(e.L, 3), fmt(e.W, 3), fmt(e.area, 3), fmt(e.dft, 2), fmt(e.mic, 2), e.mic != null && e.dft != null ? fmt(e.mic - e.dft, 2) : ""].join("\t")).join("\n"); }
-const HEAD = ["Date/time","Color","Shim ID","Bare weight (g)","Painted weight (g)","Paint weight (g)","Painted length (in)","Width for calculator (in)","Area (in2)","Gravimetric DFT (mils)","Micrometer avg (mils)","Mic - Weight (mils)"];
+function tsv(rows){ return rows.map(e => [new Date(e.t).toLocaleString(), e.color, e.id || "", fmt(e.bare, 4), fmt(e.painted, 4), fmt(e.m, 4), fmt(e.L, 3), fmt(e.W, 3), fmt(e.area, 3), fmt(e.dft, 2), fmt(e.mic, 2), e.mic != null && e.dft != null ? fmt(e.mic - e.dft, 2) : "", fmt(e.shimL, 4), fmt(e.shimW, 4), fmt(e.bareCalcG, 4), fmt(e.dftCalcBare, 2), e.bareWeighed == null ? "" : (e.bareWeighed ? "weighed" : "calculated")].join("\t")).join("\n"); }
+const HEAD = ["Date/time","Color","Shim ID","Bare weight (g)","Painted weight (g)","Paint weight (g)","Painted length (in)","Width for calculator (in)","Area (in2)","Gravimetric DFT (mils)","Micrometer avg (mils)","Mic - Weight (mils)","Shim length (in)","Shim width (in)","Calculated bare (g)","DFT with calculated bare (mils)","Bare weight source"];
 async function copyText(text, btn){
   const old = btn.textContent;
   try { await navigator.clipboard.writeText(text); btn.textContent = "Copied"; }
@@ -880,7 +888,8 @@ $("addLog").addEventListener("click", () => {
   if (!last) return;
   const pw = parseFloat($("painted").value), bare = parseFloat($("bare").value);
   log.push({ t: Date.now(), color: sel.value, id: $("shimId").value.trim(), area: last.Ain, L: last.Lin, W: last.Weff,
-    bare: dftNow ? dftNow.bare : (bare > 0 ? bare : null), painted: pw > 0 ? pw : null, m: dftNow ? dftNow.m : null, dft: dftNow ? dftNow.dft : null, mic: dftNow ? dftNow.mic : (parseFloat($("mic").value) || null) });
+    bare: dftNow ? dftNow.bare : (bare > 0 ? bare : null), painted: pw > 0 ? pw : null, m: dftNow ? dftNow.m : null, dft: dftNow ? dftNow.dft : null, mic: dftNow ? dftNow.mic : (parseFloat($("mic").value) || null),
+    shimL: dftNow ? dftNow.sL : null, shimW: dftNow ? dftNow.sW : null, bareCalcG: dftNow ? (dftNow.bareCalc ? dftNow.bare : dftNow.cmp && dftNow.cmp.bare) : null, dftCalcBare: dftNow ? (dftNow.bareCalc ? dftNow.dft : dftNow.cmp && dftNow.cmp.dft) : null, bareWeighed: dftNow ? !dftNow.bareCalc : null });
   store.set("sv_log", log); renderLog();
   ["bare","painted","mic","shimId"].forEach(id => $(id).value = ""); calcDFT();
   shots = [];
