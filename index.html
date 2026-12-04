@@ -143,7 +143,7 @@ details p,details li{font-size:.85rem;color:var(--muted)}
 
   <section class="views">
     <figure><canvas id="cvSrc" width="600" height="450"></canvas><figcaption>Detected shim outline and corners</figcaption></figure>
-    <figure><canvas id="cvRect" width="600" height="251"></canvas><figcaption>Straightened shim. Teal = counted as paint</figcaption></figure>
+    <figure><canvas id="cvRect" width="600" height="251"></canvas><figcaption>Straightened shim. Teal = counted as paint, red = marks ignored</figcaption></figure>
   </section>
 
   <section class="panel">
@@ -679,6 +679,41 @@ function analyze(src){
   paint = largestComponent(paint, Wr, Hr).mask;
   paint = fillHoles(paint, Wr, Hr);
 
+  // 5b. trim marks (marker writing, ink) that stick out past the straight paint edges
+  const trimmed = new Uint8Array(Wr * Hr); let trimPx = 0;
+  if (settings.trimMarks !== false){
+    let v0 = Hr, v1 = -1, u0 = Wr, u1 = -1;
+    for (let v = 0; v < Hr; v++) for (let u = 0; u < Wr; u++) if (paint[v * Wr + u]){ if (v < v0) v0 = v; if (v > v1) v1 = v; if (u < u0) u0 = u; if (u > u1) u1 = u; }
+    // robust line fit x = a + b*t with iterative trimming of outliers
+    const fitLine = pts => {
+      if (pts.length < 10) return null;
+      let a = med(pts.map(p => p[1]).slice()), b = 0;
+      for (let it = 0; it < 4; it++){
+        const res = pts.map(p => Math.abs(p[1] - (a + b * p[0]))), mad = med(res.slice()) + 1, tol = Math.max(2, 3 * mad);
+        const q = pts.filter((p, i) => res[i] <= tol); if (q.length < 10) break;
+        let st = 0, sx = 0, stt = 0, stx = 0; q.forEach(p => { st += p[0]; sx += p[1]; stt += p[0] * p[0]; stx += p[0] * p[1]; });
+        const n = q.length, den = n * stt - st * st; if (!den) break;
+        b = (n * stx - st * sx) / den; a = (sx - b * st) / n;
+      }
+      // tolerance from how ragged this edge really is (robust sigma), kept between 0.5 and 1.5 mm
+      const r2 = pts.map(p => Math.abs(p[1] - (a + b * p[0]))), sig = 1.4826 * med(r2.slice());
+      return [a, b, Math.min(0.059 * ppi, Math.max(0.02 * ppi, 4 * sig + 1))];
+    };
+    const left = [], right = [], top = [], bot = [];
+    const va = v0 + Math.round(0.15 * (v1 - v0)), vb = v1 - Math.round(0.15 * (v1 - v0));
+    const ua = u0 + Math.round(0.1 * (u1 - u0)), ub = u1 - Math.round(0.1 * (u1 - u0));
+    for (let v = va; v <= vb; v++){ let f = -1, l = -1; for (let u = 0; u < Wr; u++) if (paint[v * Wr + u]){ if (f < 0) f = u; l = u; } if (f >= 0){ left.push([v, f]); right.push([v, l]); } }
+    for (let u = ua; u <= ub; u++){ let f = -1, l = -1; for (let v = 0; v < Hr; v++) if (paint[v * Wr + u]){ if (f < 0) f = v; l = v; } if (f >= 0){ top.push([u, f]); bot.push([u, l]); } }
+    const L = fitLine(left), R = fitLine(right), T = fitLine(top), B = fitLine(bot);
+    if (L && R && T && B){
+      for (let v = 0; v < Hr; v++) for (let u = 0; u < Wr; u++){
+        const i = v * Wr + u; if (!paint[i]) continue;
+        if (u < L[0] + L[1] * v - L[2] || u > R[0] + R[1] * v + R[2] || v < T[0] + T[1] * u - T[2] || v > B[0] + B[1] * u + B[2]){ paint[i] = 0; trimmed[i] = 1; trimPx++; }
+      }
+      if (trimPx){ paint = largestComponent(paint, Wr, Hr).mask; }
+    }
+  }
+
   // 6. measurements
   let area = 0, minU = Wr, maxU = -1, minV = Hr, maxV = -1, edgeHit = false;
   const rowC = new Int32Array(Hr), colC = new Int32Array(Wr);
@@ -695,7 +730,7 @@ function analyze(src){
   let gl = 0, gt = 0;
   for (let v = 0; v < Hr; v += 2) for (let u = 0; u < Wr; u += 2){ const e = edgeDist(u, v); if (e > 0.06 && e < 0.4 && !paint[v * Wr + u]){ gt++; const i = (v * Wr + u) * 3; if (L3[i] > 44 && Math.hypot(L3[i + 1], L3[i + 2]) < 20) gl++; } }
 
-  return { work, C, lines, Wr, Hr, ppi, rgb, paint, Ain, Lin, Weff: Ain / Lin, Wmed, bbox: [(maxU - minU + 1) / ppi, (maxV - minV + 1) / ppi],
+  return { work, C, lines, Wr, Hr, ppi, rgb, paint, trimmed, trimA: trimPx / (ppi * ppi), Ain, Lin, Weff: Ain / Lin, Wmed, bbox: [(maxU - minU + 1) / ppi, (maxV - minV + 1) / ppi],
     sep, edgeHit, glare: gt ? gl / gt : 0, aspectErr, maxRms: Math.max(...lines.map(l => l.rms)), res: shimL / longPx, shimL, shimW, scaleSrc, dots, dotMiss, dotFit,
     frac: Ain / (shimL * shimW), ms: performance.now() - t0 };
 }
@@ -717,7 +752,8 @@ function drawRect(r){
   for (let i = 0; i < m.length; i++){
     const o = i * 4, u = i % W;
     const edge = m[i] && (u === 0 || u === W - 1 || !m[i - 1] || !m[i + 1] || !m[i - W] || !m[i + W]);
-    if (edge){ d[o] = 0; d[o + 1] = 230; d[o + 2] = 255; }
+    if (r.trimmed && r.trimmed[i]){ d[o] = 255; d[o + 1] = 60; d[o + 2] = 60; }
+    else if (edge){ d[o] = 0; d[o + 1] = 230; d[o + 2] = 255; }
     else if (m[i]){ d[o] = d[o] * 0.55; d[o + 1] = d[o + 1] * 0.55 + 90; d[o + 2] = d[o + 2] * 0.55 + 100; }
   }
   x.putImageData(img, 0, 0);
@@ -762,6 +798,7 @@ function render(r){
   if (r.sep < 15){ ch.appendChild(chip(`Low paint/brass contrast (${r.sep.toFixed(0)})`, "bad")); issues++; }
   else if (r.sep < 25){ ch.appendChild(chip(`Moderate paint/brass contrast (${r.sep.toFixed(0)})`, "warn")); issues++; }
   if (r.glare > 0.04){ ch.appendChild(chip(`Glare on brass (${(r.glare * 100).toFixed(0)}% of margin): use diffuse light`, "warn")); issues++; }
+  if (r.trimA > 0.0005) ch.appendChild(chip(`Ignored ${r.trimA.toFixed(3)} in² of marks touching the paint edge (red)`, r.trimA > 0.05 ? "warn" : "ok"));
   if (r.edgeHit){ ch.appendChild(chip("Paint reaches the shim edge: check the tape line", "warn")); issues++; }
   if (r.frac < 0.2 || r.frac > 0.85){ ch.appendChild(chip(`Painted share ${(r.frac * 100).toFixed(0)}% looks unusual`, "warn")); issues++; }
   if (r.res > 0.006){ ch.appendChild(chip(`Low resolution (${(r.res * 1000).toFixed(1)} mil/px): move closer`, "warn")); issues++; }
