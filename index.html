@@ -192,7 +192,7 @@ details p,details li{font-size:.85rem;color:var(--muted)}
         <label for="shimT">Shim thickness (in)<input id="shimT" type="number" step="0.0001" value="0.0030"></label>
         <label for="useJig" style="flex-direction:row;align-items:center;gap:8px;grid-column:1/-1"><input id="useJig" type="checkbox" checked style="width:auto"> Use jig reference dots for scale (measures each shim's real size)</label>
         <label for="jigLayout" style="grid-column:1/-1">Jig<select id="jigLayout"><option value="v2">Jig v1 / v2 (4 dots)</option><option value="v3">Jig v3 (18 dots + hold-down frame)</option></select></label>
-        <label for="frameOn" style="flex-direction:row;align-items:center;gap:8px;grid-column:1/-1"><input id="frameOn" type="checkbox" checked style="width:auto"> Hold-down frame is on (it hides the shim ends, so the bare weight must be weighed)</label>
+        <label for="frameOn" style="flex-direction:row;align-items:center;gap:8px;grid-column:1/-1"><input id="frameOn" type="checkbox" checked style="width:auto"> End-bar frame is on (it hides the shim ends, so the bare weight must be weighed). Leave unticked for the corner frame or no frame.</label>
         <label for="dotX">Corner dot spacing, long (in)<input id="dotX" type="number" step="0.001" value="7.000"></label>
         <label for="dotY">Corner dot spacing, short (in)<input id="dotY" type="number" step="0.001" value="3.500"></label>
       </div>
@@ -480,6 +480,22 @@ function fitDots(img, inch, w, h){
   return best;
 }
 
+function fitDotsRobust(img, inch, w, h){
+  let f = fitDots(img, inch, w, h); f.dropped = 0;
+  if (img.length < 8) return f;
+  for (let it = 0; it < 2; it++){
+    const res = img.map((p, i) => { const q = applyH(f.H, undistort(p, f.k1, w, h)); return Math.hypot(q[0] - inch[i][0], q[1] - inch[i][1]); });
+    const md = res.slice().sort((a, b) => a - b)[res.length >> 1], lim = Math.max(0.006, 3 * md);
+    const keep = res.map(r => r <= lim);
+    const n = keep.filter(Boolean).length;
+    if (n === img.length || n < 8) break;
+    const dropped = f.dropped + img.length - n;
+    img = img.filter((p, i) => keep[i]); inch = inch.filter((p, i) => keep[i]);
+    f = fitDots(img, inch, w, h); f.dropped = dropped;
+  }
+  f.used = img.length; return f;
+}
+
 /* ---------- jig reference dots ---------- */
 function findDots(small, work, shim, mx, my, ct, st, su, gm){
   const w = small.w, h = small.h, n = w * h, d = small.d;
@@ -579,11 +595,18 @@ function analyze(src){
   const th = 0.5 * Math.atan2(2 * sxy, sxx - syy), ct = Math.cos(th), st = Math.sin(th);
   let su = 0, sv = 0;
   for (let i = 0; i < n; i++) if (shim[i]){ const dx = i % sw - mx, dy = ((i / sw) | 0) - my; su = Math.max(su, Math.abs(dx * ct + dy * st)); sv = Math.max(sv, Math.abs(-dx * st + dy * ct)); }
-  const signs = [[-1, -1], [1, -1], [1, 1], [-1, 1]], rough = signs.map(() => [0, 0]), bestS = [-1e9, -1e9, -1e9, -1e9];
+  // robust side positions (median extent over the middle of each side), so covered corners do not pull the corners in
+  const nbU = Math.ceil(2 * su) + 3, nbV = Math.ceil(2 * sv) + 3;
+  const uLo = new Float32Array(nbV).fill(1e9), uHi = new Float32Array(nbV).fill(-1e9), vLo = new Float32Array(nbU).fill(1e9), vHi = new Float32Array(nbU).fill(-1e9);
   for (let i = 0; i < n; i++) if (shim[i]){
-    const x = i % sw, y = (i / sw) | 0, dx = x - mx, dy = y - my, u = dx * ct + dy * st, v = -dx * st + dy * ct;
-    for (let k = 0; k < 4; k++){ const s = signs[k][0] * u / su + signs[k][1] * v / sv; if (s > bestS[k]){ bestS[k] = s; rough[k] = [x, y]; } }
+    const dx = i % sw - mx, dy = ((i / sw) | 0) - my, u = dx * ct + dy * st, v = -dx * st + dy * ct;
+    const bv = Math.round(v + sv + 1), bu = Math.round(u + su + 1);
+    if (u < uLo[bv]) uLo[bv] = u; if (u > uHi[bv]) uHi[bv] = u; if (v < vLo[bu]) vLo[bu] = v; if (v > vHi[bu]) vHi[bu] = v;
   }
+  const midMed = (arr, nb, half, sgn) => { const out = []; for (let b = 0; b < nb; b++){ const c = b - half - 1; if (Math.abs(c) < 0.6 * half && Math.abs(arr[b]) < 1e8) out.push(arr[b]); } out.sort((a, b) => a - b); return out.length ? out[out.length >> 1] : sgn * half; };
+  const U0 = midMed(uLo, nbV, sv, -1), U1 = midMed(uHi, nbV, sv, 1), V0 = midMed(vLo, nbU, su, -1), V1 = midMed(vHi, nbU, su, 1);
+  const toXY = (u, v) => [mx + u * ct - v * st, my + u * st + v * ct];
+  const rough = [toXY(U0, V0), toXY(U1, V0), toXY(U1, V1), toXY(U0, V1)];
 
   // 3. refine each edge on the full-resolution image (sub-pixel)
   const K = work.w / sw, cx = mx * K, cy = my * K;
@@ -600,24 +623,34 @@ function analyze(src){
     let nx = -ey / len, ny = ex / len;
     const midx = (a[0] + b[0]) / 2, midy = (a[1] + b[1]) / 2;
     if ((midx - cx) * nx + (midy - cy) * ny < 0){ nx = -nx; ny = -ny; }
-    let pts = [];
-    for (let k = 0; k <= 120; k++){
-      const t = 0.1 + 0.8 * k / 120, bx = a[0] + t * ex, by = a[1] + t * ey;
-      let prev = null, found = null;
-      for (let o = -R; o <= R; o += 0.5){
-        bilinear(work, bx + o * nx, by + o * ny, col); const v = tv(col);
-        if (prev !== null && prev >= 0.5 && v < 0.5){ const f = (prev - 0.5) / (prev - v); const so = o - 0.5 + f * 0.5; if (found === null || Math.abs(so) < Math.abs(found)) found = so; }
-        prev = v;
+    const sample = (a0, Rs) => { const out = [];
+      for (let k = 0; k <= 120; k++){
+        const t = 0.15 + 0.7 * k / 120, bx = a0[0] + t * ex, by = a0[1] + t * ey;
+        let prev = null, found = null;
+        for (let o = -Rs; o <= Rs; o += 0.5){
+          bilinear(work, bx + o * nx, by + o * ny, col); const v = tv(col);
+          if (prev !== null && prev >= 0.5 && v < 0.5){ const f = (prev - 0.5) / (prev - v); const so = o - 0.5 + f * 0.5; if (found === null || Math.abs(so) < Math.abs(found)) found = so; }
+          prev = v;
+        }
+        if (found !== null) out.push([bx + found * nx, by + found * ny]);
       }
-      if (found !== null) pts.push([bx + found * nx, by + found * ny]);
-    }
+      return out; };
+    const robustFit = q => { let L = fitLine(q);
+      for (let it = 0; it < 2; it++){
+        const tol = Math.max(1.0, 2.5 * L.rms);
+        const kept = q.filter(p => Math.abs(-(p[0] - L.mx) * L.dy + (p[1] - L.my) * L.dx) <= tol);
+        if (kept.length >= 20){ q = kept; L = fitLine(q); }
+      }
+      return [L, q]; };
+    // pass 1: wide search around the rough edge; pass 2: tight search around the first fit
+    let pts = sample(a, 3 * R);
     if (pts.length < 20) throw new Error("Could not find a clean shim edge. Check that the shim is flat and nothing covers its edge.");
-    let L = fitLine(pts);
-    for (let it = 0; it < 2; it++){
-      const tol = Math.max(1.0, 2.5 * L.rms);
-      const kept = pts.filter(p => Math.abs(-(p[0] - L.mx) * L.dy + (p[1] - L.my) * L.dx) <= tol);
-      if (kept.length >= 20){ pts = kept; L = fitLine(pts); }
-    }
+    let [L] = robustFit(pts);
+    const off = -(a[0] - L.mx) * L.dy + (a[1] - L.my) * L.dx;      // signed distance of the rough edge from the fit
+    const a2 = [a[0] + off * L.dy, a[1] - off * L.dx];
+    const p2 = sample(a2, R);
+    if (p2.length >= 20) pts = p2;
+    [L, pts] = robustFit(pts);
     L.n = pts.length; lines.push(L);
   }
   let C = [];
@@ -630,10 +663,10 @@ function analyze(src){
   if (settings.useJig){
     const r = findDots(small, work, shim, mx, my, ct, st, su, gm);
     if (r.dots){
-      const fit = fitDots(r.dots, r.inch, work.w, work.h);
+      const fit = fitDotsRobust(r.dots, r.inch, work.w, work.h);
       const Ci = C.map(p => applyH(fit.H, undistort(p, fit.k1, work.w, work.h))), d = (a, b) => Math.hypot(Ci[b][0] - Ci[a][0], Ci[b][1] - Ci[a][1]);
       shimL = (d(0, 1) + d(2, 3)) / 2; shimW = (d(1, 2) + d(3, 0)) / 2; scaleSrc = "jig"; dots = r.dots;
-      dotFit = { n: r.dots.length, expected: r.expected, rms: fit.rms, k1: fit.k1 }; rectMap = { H: fit.H, k1: fit.k1, Ci };
+      dotFit = { n: r.dots.length, expected: r.expected, rms: fit.rms, k1: fit.k1, dropped: fit.dropped || 0 }; rectMap = { H: fit.H, k1: fit.k1, Ci };
     } else dotMiss = r.why;
   }
   const aspectErr = scaleSrc === "jig" ? 0 : (longPx / shortPx) / (settings.L / settings.W) - 1;
@@ -792,7 +825,8 @@ function render(r){
     const f = r.dotFit, mil = f.rms * 1000, lens = Math.abs(f.k1) > 1e-6 ? ` · lens corrected` : "";
     if (f.n < f.expected){ ch.appendChild(chip(`Only ${f.n} of ${f.expected} jig dots found: keep every dot in frame and uncovered`, "warn")); issues++; }
     if (f.n > 4){ if (mil > 4){ ch.appendChild(chip(`Dot fit ±${mil.toFixed(1)} mil (${f.n} dots): check the jig is flat and dots are flush`, "warn")); issues++; }
-      else ch.appendChild(chip(`Dot fit ±${mil.toFixed(1)} mil · ${f.n} dots${lens}`, "ok")); }
+      else ch.appendChild(chip(`Dot fit ±${mil.toFixed(1)} mil · ${f.n - f.dropped} dots${lens}`, "ok")); }
+    if (f.dropped) ch.appendChild(chip(`Ignored ${f.dropped} dot${f.dropped > 1 ? "s" : ""} that didn't line up (glare, smudge or a raised rim)`, f.dropped > 3 ? "warn" : "ok"));
   }
   if (r.nShots > 1){ const pct = 100 * r.sdA / r.Ain;
     ch.appendChild(chip(`Average of ${r.nShots} shots of this shim (tap New shim before the next one) · spread ±${r.sdA.toFixed(3)} in² (${pct.toFixed(2)}%)`, pct > 0.4 ? "warn" : "ok")); if (pct > 0.4) issues++; }
@@ -839,7 +873,7 @@ function calcDFT(){
   const bareCalc = !(bare > 0); const sL = last && last.scaleSrc === "jig" ? last.shimL : settings.L, sW = last && last.scaleSrc === "jig" ? last.shimW : settings.W;
   const fullShim = !!(last && last.scaleSrc === "jig" && !(settings.layout === "v3" && settings.frameOn));
   if (bareCalc && settings.layout === "v3" && settings.frameOn){ dftNow = null; $("addLog").disabled = !last;
-    $("dftOut").textContent = "— mils"; $("dftMeta").textContent = "Weigh the bare shim: the hold-down frame covers the shim ends, so the app cannot size it for a calculated weight. To test a calculated bare weight, take the frame off and untick “Hold-down frame is on” in Settings.";
+    $("dftOut").textContent = "— mils"; $("dftMeta").textContent = "Weigh the bare shim: the hold-down frame covers the shim ends, so the app cannot size it for a calculated weight. To test a calculated bare weight, take the frame off and untick “End-bar frame is on” in Settings, or use the corner frame.";
     const rd0 = $("rDFT"); rd0.textContent = "Enter the bare shim weight"; rd0.className = "v wait"; return; }
   if (bareCalc) bare = sL * sW * settings.T * 139.78;
   dftNow = null; $("addLog").disabled = !last;
